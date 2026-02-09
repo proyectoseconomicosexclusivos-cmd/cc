@@ -23,17 +23,17 @@ export const Dashboard: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Carga inicial
   useEffect(() => {
     loadLeadsFromSupabase();
-    // Recuperar URL guardada
     const savedUrl = localStorage.getItem('backend_url');
     if (savedUrl) setBackendUrl(savedUrl);
   }, []);
 
   const saveBackendUrl = (url: string) => {
-      setBackendUrl(url);
-      localStorage.setItem('backend_url', url);
+      // Limpiar URL de barras finales
+      const cleanUrl = url.replace(/\/$/, "");
+      setBackendUrl(cleanUrl);
+      localStorage.setItem('backend_url', cleanUrl);
       setIsEditingUrl(false);
   };
 
@@ -77,13 +77,11 @@ export const Dashboard: React.FC = () => {
 
   const handleManualSave = async (data: { name: string; phone: string; segment: LeadSegment; notes: string; contactNow: boolean }) => {
     setIsLoading(true);
-    setSyncStatus('Guardando...');
+    setSyncStatus('Procesando Lead...');
     
-    // 1. Clasificación Rápida
+    // 1. Preparar Datos
     const mockRow = { Tipo: data.segment }; 
     const { priority } = await classifyImportedLead(mockRow);
-    
-    // 2. Normalización de Teléfono (+34)
     const normalizedPhone = normalizePhone(data.phone);
 
     const newLead: Lead = {
@@ -99,21 +97,40 @@ export const Dashboard: React.FC = () => {
     };
 
     try {
-        // 3. Guardar en DB
+        // 2. Si es "Contactar Ya", enviamos al backend PRIMERO (Vía Rápida)
+        if (data.contactNow) {
+            setSyncStatus('Contactando IA...');
+            const url = backendUrl.endsWith('/') ? backendUrl.slice(0, -1) : backendUrl;
+            
+            try {
+                // Usamos el nuevo endpoint /contact-now que no depende de DB
+                const response = await fetch(`${url}/contact-now`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ 
+                        name: newLead.name, 
+                        phone: newLead.phone,
+                        id: newLead.id // Enviamos ID para que el backend intente actualizar DB después
+                    })
+                });
+
+                if (!response.ok) throw new Error('Falló el envío de WhatsApp');
+                setSyncStatus('Mensaje Enviado');
+                alert(`✅ IA Activada: Mensaje enviado a ${newLead.phone}`);
+            } catch (err) {
+                console.error("Error contactando backend:", err);
+                alert("⚠️ El lead se guardará, pero no se pudo enviar el WhatsApp. Verifica la URL del servidor.");
+            }
+        }
+
+        // 3. Guardar en Base de Datos (Supabase)
         await saveOrUpdateLead(newLead);
         
-        // 4. Actualizar UI Local
+        // 4. Actualizar Vista
         setLeads(prev => [newLead, ...prev]); 
         setSelectedLead(newLead);
-        setSyncStatus('Guardado');
-
-        // 5. Contactar IA (Backend)
-        if (data.contactNow) {
-            // Pequeña pausa para asegurar que DB haya procesado la inserción antes de que el Backend la busque
-            setTimeout(async () => {
-                await triggerBroadcast([newLead.id]);
-            }, 500);
-        }
+        
+        if (!data.contactNow) setSyncStatus('Guardado');
 
     } catch (error) {
         console.error(error);
@@ -141,47 +158,39 @@ export const Dashboard: React.FC = () => {
     setSelectedIds(newSet);
   };
 
-  const triggerBroadcast = async (ids: string[]) => {
-      if (ids.length === 0) return;
-      setSyncStatus('Contactando Servidor...');
-      
-      try {
-        const url = backendUrl.endsWith('/') ? backendUrl.slice(0, -1) : backendUrl;
-        
-        console.log(`Enviando petición a: ${url}/broadcast`);
+  // Función para campañas masivas (usa el endpoint antiguo que lee de DB)
+  const handleLaunchCampaign = async () => {
+    if (selectedIds.size === 0) return;
+    const confirm = window.confirm(`¿Lanzar campaña a ${selectedIds.size} contactos?`);
+    if (!confirm) return;
 
+    setIsLoading(true);
+    setSyncStatus('Enviando masivo...');
+
+    try {
+        const url = backendUrl.endsWith('/') ? backendUrl.slice(0, -1) : backendUrl;
         const response = await fetch(`${url}/broadcast`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ leadIds: ids })
+            body: JSON.stringify({ leadIds: Array.from(selectedIds) })
         });
 
         if (response.ok) {
             const data = await response.json();
-            alert(`¡CEREBRO ACTIVADO!\n${data.message}`);
-            
-            // Recargar estados después de un momento
-            setTimeout(() => loadLeadsFromSupabase(), 2000);
-            
+            alert(`¡Campaña Lanzada!\n${data.message}`);
+            await loadLeadsFromSupabase();
             setSelectedIds(new Set());
-            setSyncStatus('Enviado');
+            setSyncStatus('Campaña OK');
         } else {
-            throw new Error(`Error ${response.status}: ${response.statusText}`);
+            throw new Error("Error en servidor");
         }
     } catch (error) {
         console.error(error);
-        alert(`❌ ERROR DE CONEXIÓN CON EL CEREBRO\n\nNo se pudo conectar a: ${backendUrl}\n\n1. Verifica que tu servidor en Render/Railway esté corriendo.\n2. Verifica que la URL en el menú lateral sea correcta (sin espacios).`);
+        alert("Error de conexión. Verifica la URL del servidor.");
         setSyncStatus('Error Conexión');
+    } finally {
+        setIsLoading(false);
     }
-  };
-
-  const handleLaunchCampaign = async () => {
-    if (selectedIds.size === 0) return;
-    const confirm = window.confirm(`¿Lanzar campaña a ${selectedIds.size} contactos usando el servidor en ${backendUrl}?`);
-    if (!confirm) return;
-    setIsLoading(true);
-    await triggerBroadcast(Array.from(selectedIds));
-    setIsLoading(false);
   };
 
   const stats = {
